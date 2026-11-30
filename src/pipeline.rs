@@ -90,7 +90,7 @@ pub fn index_catalog(
                     match ex.extract(&path, MAX_PDF_BYTES) {
                         Ok(x) => {
                             let text = x.pages.join("\n");
-                            idx.index((id - start) as u32, &text);
+                            idx.index(id as u32, &text);
                         }
                         Err(_) => errs += 1,
                     }
@@ -114,7 +114,7 @@ pub fn index_catalog(
     });
     let mut full = Bm25::new();
     for (t, part) in partials.into_iter().enumerate() {
-        full.merge_chunk(part, (t * chunk) as u32);
+        full.merge_chunk(part);
     }
     let (terms, tokens) = full.stats();
     let err_total: u32 = err_counts.iter().sum();
@@ -192,7 +192,7 @@ pub fn scan_and_index(
                                     }
                                     first_dbg = false;
                                 }
-                                idx.index((id - start) as u32, &text);
+                                idx.index(id as u32, &text);
                             }
                             Err(e) => {
                                 errs += 1;
@@ -225,10 +225,8 @@ pub fn scan_and_index(
     // Слить чанки с offset: postings doc_id + offset
     let n_partials = partials.len();
     let mut full = Bm25::new();
-    for (t, part) in partials.into_iter().enumerate() {
-        let offset = (t * chunk) as u32;
-        full.merge_chunk(part, offset);
-        let _ = t;
+    for part in partials.into_iter() {
+        full.merge_chunk(part);
     }
     let err_total: u32 = err_counts.iter().sum();
     let (terms, tokens) = full.stats();

@@ -51,7 +51,12 @@ impl Bm25 {
                 self.total_terms += 1;
             }
         }
-        self.doc_len.push(len);
+        // doc_len индексируется глобальным doc_id: «дырки» (неиндексированные/битые
+        // файлы) заполняются нулевой длиной, иначе смещения чанков съезжают
+        while self.doc_len.len() <= doc_id as usize {
+            self.doc_len.push(0);
+        }
+        self.doc_len[doc_id as usize] = len;
         self.recompute_avgdl();
     }
 
@@ -80,15 +85,21 @@ impl Bm25 {
         scores
     }
 
-    /// Слияние чанка: doc_id сдвигается на offset (чанки не пересекаются).
-    pub fn merge_chunk(&mut self, other: Bm25, offset: u32) {
-        for (term, posts) in other.postings {
-            self.postings
-                .entry(term)
-                .or_default()
-                .extend(posts.into_iter().map(|(d, tf)| (d + offset, tf)));
+    /// Слияние чанка: doc_id уже глобальные, doc_len растягивается нулями до нужной длины
+    /// («дырки» — неиндексированные/битые файлы).
+    pub fn merge_chunk(&mut self, other: Bm25) {
+        let mut max_needed = other.doc_len.len();
+        for posts in other.postings.values() {
+            if let Some(&(d, _)) = posts.last() {
+                max_needed = max_needed.max(d as usize + 1);
+            }
         }
-        self.doc_len.extend(other.doc_len);
+        while self.doc_len.len() < max_needed {
+            self.doc_len.push(0);
+        }
+        for (term, posts) in other.postings {
+            self.postings.entry(term).or_default().extend(posts);
+        }
         self.total_terms += other.total_terms;
         self.recompute_avgdl();
     }
@@ -314,5 +325,20 @@ mod tests {
     fn empty_query_empty_hits() {
         let idx = Bm25::new();
         assert!(idx.search("", 5).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod real_index {
+    use super::*;
+
+    #[test]
+    fn real_index_search_no_crash() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/index_real.pdfcat");
+        let idx = Bm25::load(path).expect("load index");
+        println!("docs: {}, terms: {}", idx.doc_len.len(), idx.postings.len());
+        let hits = idx.search("modbus", 3);
+        println!("hits: {}", hits.len());
+        assert!(!hits.is_empty());
     }
 }

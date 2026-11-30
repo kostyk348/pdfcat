@@ -652,7 +652,11 @@ impl PdfDoc {
 
     /// Object stream: распаковать и получить (First, байты) — вызывается лениво.
     fn objstm_load(&self, num: u32) -> Option<()> {
-        let dbg = std::env::var("PDFCAT_DEBUG").as_deref() == Ok("1");
+        let dbg = |m: &str| {
+            if std::env::var("PDFCAT_DEBUG").as_deref() == Ok("1") {
+                eprintln!("[objstm] {m}");
+            }
+        };
         if self.objstm_data.borrow().contains_key(&num) {
             return Some(());
         }
@@ -663,14 +667,14 @@ impl PdfDoc {
         let (dict, bytes) = match self.raw_stream_at(off) {
             Some(v) => v,
             None => {
-                if dbg { eprintln!("[objstm] no stream at {off}"); }
+                dbg("[objstm] no stream at {off}");
                 return None;
             }
         };
         let n = match dict.get(&b"N".to_vec()).and_then(Self::num_of) {
             Some(v) => v as usize,
             None => {
-                if dbg { eprintln!("[objstm] no /N"); }
+                dbg("[objstm] no /N");
                 return None;
             }
         };
@@ -913,34 +917,9 @@ impl PdfDoc {
     }
 
     pub(crate) fn obj_dict(&self, num: u32) -> Option<HashMap<Vec<u8>, Value>> {
-        let dbg = std::env::var("PDFCAT_DEBUG").as_deref() == Ok("1");
-        if dbg {
-            let ent = self.xref.get(&num);
-            let ent_s = match ent {
-                Some(XEntry::Offset(o)) => format!("Offset({o})"),
-                Some(XEntry::InStm(a, b)) => format!("InStm({a},{b})"),
-                None => "none".to_string(),
-            };
-            eprintln!("[obj_dict] #{num}: xref={ent_s} offsets={:?}", self.offsets.get(&num));
-        }
-        // Объект может лежать в object stream (PDF 1.5+)
+                // Объект может лежать в object stream (PDF 1.5+)
         if matches!(self.xref.get(&num), Some(XEntry::InStm(_, _))) {
             let v = self.objstm_value(num);
-            if dbg {
-                let kind = match &v {
-                    Some(Value::Dict(_)) => "Dict",
-                    Some(Value::Array(_)) => "Array",
-                    Some(Value::Num(_)) => "Num",
-                    Some(Value::Name(_)) => "Name",
-                    Some(Value::Bool(_)) => "Bool",
-                    Some(Value::Str(_)) => "Str",
-                    Some(Value::Str(_)) => "Str",
-                    Some(Value::Ref(..)) => "Ref",
-                    Some(Value::Null) => "Null",
-                    None => "NONE",
-                };
-                eprintln!("[objstm] #{num} -> {kind}");
-            }
             return match v {
                 Some(Value::Dict(d)) => Some(d),
                 _ => None,
@@ -1234,6 +1213,9 @@ fn utf16be_to_string(bytes: &[u8]) -> Option<String> {
 pub(crate) struct FontMap {
     pub two_byte: bool,
     pub cmap: ToUnicode,
+    pub bold: bool,
+    pub italic: bool,
+    pub mono: bool,
 }
 
 
@@ -1374,7 +1356,24 @@ pub(crate) fn page_fonts(doc: &PdfDoc, page_obj: u32) -> HashMap<Vec<u8>, FontMa
                         Some(Value::Name(n)) => n.clone(),
                         _ => Vec::new(),
                     };
-                    let mut fm = FontMap { two_byte: subtype == b"Type0", cmap: ToUnicode::default() };
+                    // Подсказки начертания из /BaseFont: AAAAAA+TimesNewRoman,Bold → bold
+                    let base = fdict
+                        .get(&b"BaseFont".to_vec())
+                        .and_then(|v| match v {
+                            Value::Name(n) => Some(n.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let base_s = String::from_utf8_lossy(&base).to_lowercase();
+                    let mut fm = FontMap {
+                        two_byte: subtype == b"Type0",
+                        cmap: ToUnicode::default(),
+                        bold: base_s.contains("bold") || base_s.contains("black") || base_s.contains("semibold"),
+                        italic: base_s.contains("italic") || base_s.contains("oblique"),
+                        mono: base_s.contains("courier")
+                            || base_s.contains("mono")
+                            || base_s.contains("consolas"),
+                    };
                     if let Some(tu) = fdict.get(&b"ToUnicode".to_vec()).and_then(|v| doc.resolve_ref(v)) {
                         if let Ok(Some(cmap_src)) = doc.stream_of(tu) {
                             if cmap_src.len() <= 16 * 1024 * 1024 {
@@ -1435,14 +1434,24 @@ fn extract_text_page(content: &[u8], fonts: &HashMap<Vec<u8>, FontMap>) -> Strin
                 continue;
             }
             b'[' => {
-                // TJ-массив: читаем до ]
-                let (strs, ni) = read_array_strings(content, i);
+                // TJ-массив: строки + числа-кёрнинга; склеиваем без пробелов,
+                // видимый пробел даёт только большой отрицательный сдвиг
+                let (items, ni) = read_tj_array(content, i);
                 i = ni;
                 if in_text {
-                    for s in &strs {
-                        let dec = decode_bytes(s, cur_font.as_ref());
-                        push_str!(dec.as_str());
+                    let mut joined = String::new();
+                    for item in &items {
+                        match item {
+                            (Some(s), _) => joined.push_str(&decode_bytes(s, cur_font.as_ref())),
+                            (None, Some(n)) => {
+                                if *n <= -100 {
+                                    joined.push(' ');
+                                }
+                            }
+                            (None, None) => {}
+                        }
                     }
+                    push_str!(joined.as_str());
                 }
                 continue;
             }
@@ -1621,10 +1630,10 @@ fn read_hex(data: &[u8], mut i: usize) -> (Vec<u8>, usize) {
     (out, i + 1)
 }
 
-/// TJ-массив: достаём строки, игнорируя числа (кёрнинг).
-fn read_array_strings(data: &[u8], mut i: usize) -> (Vec<Vec<u8>>, usize) {
+/// TJ-массив: элементы — строки (Some) и числа-кёрнинга (None, Some(num)).
+fn read_tj_array(data: &[u8], mut i: usize) -> (Vec<(Option<Vec<u8>>, Option<i32>)>, usize) {
     i += 1;
-    let mut out = Vec::new();
+    let mut out: Vec<(Option<Vec<u8>>, Option<i32>)> = Vec::new();
     let mut depth = 1;
     while i < data.len() {
         match data[i] {
@@ -1641,15 +1650,33 @@ fn read_array_strings(data: &[u8], mut i: usize) -> (Vec<Vec<u8>>, usize) {
             }
             b'(' => {
                 let (s, ni) = read_literal(data, i);
-                out.push(s);
+                out.push((Some(s), None));
                 i = ni;
             }
             b'<' => {
                 let (s, ni) = read_hex(data, i);
-                out.push(s);
+                out.push((Some(s), None));
                 i = ni;
             }
-            _ => i += 1,
+            _ => {
+                // число (может со знаком)
+                let start = i;
+                if data[i] == b'-' || data[i] == b'+' {
+                    i += 1;
+                }
+                while i < data.len() && data[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i > start {
+                    let n: i32 = std::str::from_utf8(&data[start..i])
+                        .ok()
+                        .and_then(|t| t.parse().ok())
+                        .unwrap_or(0);
+                    out.push((None, Some(n)));
+                } else {
+                    i += 1;
+                }
+            }
         }
     }
     (out, i)

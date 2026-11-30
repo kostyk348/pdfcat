@@ -570,10 +570,18 @@ fn draw_text_op(
     }
     let rot = m.angle_deg();
     unsafe {
-        let face = utf8_to_wide("Segoe UI");
+        // Начертание из /BaseFont (bold/italic/mono), моно → Consolas
+        let (face_name, weight, italic_flag) = match fi {
+            Some(fm) => {
+                let face = if fm.mono { "Consolas" } else { "Segoe UI" };
+                let w = if fm.bold { 700 } else { 400 };
+                (face, w, fm.italic as i32)
+            }
+            None => ("Segoe UI", 400, 0),
+        };
+        let face = utf8_to_wide(face_name);
         let esc = (rot * 10) as i32;
-        let weight = 400i32;
-        let f = CreateFontW(-fpx, 0, esc, esc, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr());
+        let f = CreateFontW(-fpx, 0, esc, esc, weight, italic_flag as u32, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr());
         SelectObject(hdc, f);
         SetTextColor(hdc, colorref(st.fill));
         SetBkMode(hdc, TRANSPARENT_BK);
