@@ -3,7 +3,7 @@
 
 use crate::bm25::Bm25;
 use crate::domain::Catalog;
-use crate::pdf::{debug_contents, PdfExtractor};
+use crate::pdf::PdfExtractor;
 use crate::ports::Searcher;
 use crate::ports::TextExtractor;
 
@@ -23,6 +23,25 @@ pub fn cmd_scan_index(root: &str, max_depth: u32) -> i32 {
             println!(
                 "каталогов {} · файлов {} · PDF {} · проиндексировано {} (ошибок {}) · скан {} мс · индекс {} мс · токенов {}",
                 st.dirs, st.files, st.pdfs, st.indexed, st.errors, st.scan_ms, st.index_ms, st.tokens
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// `pdfcat index [лимит]` — индексация текста уже просканированного каталога.
+pub fn cmd_index(limit: usize) -> i32 {
+    let db = crate::win::db_dir();
+    let progress = std::sync::Arc::new(std::sync::Mutex::new(String::from("индексирую…")));
+    match crate::pipeline::index_catalog_lim(&db, 8, limit, &progress) {
+        Ok(st) => {
+            println!(
+                "проиндексировано {} PDF · терминов {} · токенов {} · ошибок {} · {} мс",
+                st.indexed, st.terms, st.tokens, st.errors, st.index_ms
             );
             0
         }
@@ -130,9 +149,10 @@ pub fn cmd_peek(n: u32) -> i32 {
 }
 
 pub fn help() {
-    println!("pdfcat 0.3.0 — каталогизатор PDF (Win7, ноль зависимостей)");
-    println!("  pdfcat                окно Bento (GUI)");
-    println!("  pdfcat scan  <путь> [глубина]   скан + параллельная индексация");
+    println!("pdfcat {} — каталогизатор PDF (Win7, ноль зависимостей)", env!("CARGO_PKG_VERSION"));
+    println!("  pdfcat                          окно Bento (GUI)");
+    println!("  pdfcat scan  <путь> [глубина]   скан каталога (+ индекс текста)");
+    println!("  pdfcat index [лимит]            индексация текста по готовому каталогу");
     println!("  pdfcat search <запрос> [лимит]  BM25 по тексту / по имени");
     println!("  pdfcat stats                    статистика каталога");
     println!("  pdfcat peek  <N>                извлечённый текст записи N");

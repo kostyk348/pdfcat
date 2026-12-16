@@ -6,9 +6,20 @@
 
 use crate::pdf::{page_fonts, FontMap, PdfDoc, Value};
 use crate::win::*;
-use std::ffi::c_void;
-use crate::win::*;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::OnceLock;
+
+/// Отладочные флаги читаются из окружения один раз (раньше — системный вызов
+/// std::env::var на каждый текстовый/графический оператор; v0.6).
+fn dbg_pdf() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("PDFCAT_DEBUG").as_deref() == Ok("1"))
+}
+fn dbg_jpeg() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("JPEG_DEBUG").as_deref() == Ok("1"))
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Mat {
@@ -144,7 +155,7 @@ impl PdfRender {
     /// Рендер страницы прямо в контекст окна: страница -> прямоугольник dst.
     /// zoom — пикселей на пункт; offx/offy — прокрутка в пикселях.
     pub fn render_page_into(&self, hdc: HDC, dst: (i32, i32, i32, i32), page: usize, zoom: f64, offx: f64, offy: f64) { unsafe {
-        if std::env::var("JPEG_DEBUG").as_deref() == Ok("1") {
+        if dbg_jpeg() {
             eprintln!("[rp] page={page} pages={} dst={dst:?}", self.pages.len());
         }
         let Some((obj, mb)) = self.pages.get(page.min(self.pages.len().saturating_sub(1))).copied() else {
@@ -170,7 +181,7 @@ impl PdfRender {
             }
             _ => Vec::new(),
         };
-        if std::env::var("JPEG_DEBUG").as_deref() == Ok("1") {
+        if dbg_jpeg() {
             eprintln!("[content] len={}", content.len());
         }
         if content.is_empty() {
@@ -186,7 +197,7 @@ impl PdfRender {
             e: dst.0 as f64 - s * mb.0 - offx,
             f: dst.1 as f64 + s * mb.3 + offy,
         };
-        if std::env::var("PDFCAT_DEBUG").as_deref() == Ok("1") {
+        if dbg_pdf() {
             eprintln!("[page] dst={dst:?} zoom={zoom} offy={offy} mb={mb:?} base=({:.2},{:.2},{:.2},{:.2},{:.2},{:.2})", base.a, base.b, base.c, base.d, base.e, base.f);
         }
         let fonts = page_fonts(&self.doc, obj);
@@ -441,7 +452,7 @@ fn draw_xobject(
     hdc: HDC, doc: &PdfDoc, images: &std::cell::RefCell<std::collections::HashMap<u32, (usize, usize, Vec<u8>)>>,
     name: &[u8], ctm: Mat, resources: &Value,
 ) {
-    if std::env::var("JPEG_DEBUG").as_deref() == Ok("1") {
+    if dbg_jpeg() {
         eprintln!("[xobj] вход name={name:?} res={resources:?}");
     }
     let res_dict: Option<HashMap<Vec<u8>, Value>> = match resources {
@@ -460,7 +471,7 @@ fn draw_xobject(
     let Some(Value::Ref(obj, _)) = xd.get(name) else { return };
     let Some(xdict) = doc.obj_dict(*obj) else { return };
     let is_image = matches!(xdict.get(&b"Subtype".to_vec()), Some(Value::Name(n)) if n == b"Image");
-    if std::env::var("JPEG_DEBUG").as_deref() == Ok("1") {
+    if dbg_jpeg() {
         eprintln!("[xobj] subtype: {:?}", xdict.get(&b"Subtype".to_vec()));
         eprintln!("[xobj] width: {:?}", xdict.get(&b"Width".to_vec()));
     }
@@ -481,7 +492,7 @@ fn draw_xobject(
     let mut cache = images.borrow_mut();
     let (iw, ih, rgb) = cache.entry(*obj).or_insert_with(|| {
         let raw = doc.stream_of(*obj).ok().flatten().unwrap_or_default();
-        if std::env::var("JPEG_DEBUG").as_deref() == Ok("1") {
+        if dbg_jpeg() {
             eprintln!("[xobj] raw={}", raw.len());
         }
         let rgb = match xdict.get(&b"Filter".to_vec()) {
@@ -498,7 +509,7 @@ fn draw_xobject(
     }
     let p00 = ctm.apply(0.0, 0.0);
     let p11 = ctm.apply(1.0, 1.0);
-    if std::env::var("JPEG_DEBUG").as_deref() == Ok("1") {
+    if dbg_jpeg() {
         eprintln!("[xobj] {name:?} iw={iw} ih={ih} rgb={} p00={p00:?} p11={p11:?}", rgb.len());
     }
     let (l, t, r, b) = rect_norm(p00, p11);
@@ -565,7 +576,7 @@ fn draw_text_op(
     let (x, y) = m.apply(0.0, 0.0);
     let scale = m.scale();
     let fpx = (size * scale).max(2.0) as i32;
-    if std::env::var("PDFCAT_DEBUG").as_deref() == Ok("1") {
+    if dbg_pdf() {
         eprintln!("[draw] font={:?} px=({x},{y}) fpx={fpx} text={:?}", font_name, text);
     }
     let rot = m.angle_deg();
@@ -579,18 +590,38 @@ fn draw_text_op(
             }
             None => ("Segoe UI", 400, 0),
         };
-        let face = utf8_to_wide(face_name);
         let esc = (rot * 10) as i32;
-        let f = CreateFontW(-fpx, 0, esc, esc, weight, italic_flag as u32, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr());
+        // v0.6: HFONT кэшируются по (размер, начертание, поворот) — раньше
+        // CreateFontW+DeleteObject делались на КАЖДЫЙ текстовый чанк.
+        let f = cached_font(fpx, esc, weight, italic_flag, face_name);
         SelectObject(hdc, f);
         SetTextColor(hdc, colorref(st.fill));
         SetBkMode(hdc, TRANSPARENT_BK);
         SetTextAlign(hdc, TA_BASELINE | TA_LEFT);
         let w = utf8_to_wide(&text);
         TextOutW(hdc, x as i32, y as i32, w.as_ptr(), (w.len() - 1) as i32);
-        DeleteObject(f);
         let _ = font_name;
     }
+}
+
+thread_local! {
+    /// (fpx, esc, weight, italic, face) → HFONT. Живёт на время процесса: размеров
+    /// и начертаний конечное число, шрифты переиспользуются между страницами.
+    static FONTS: RefCell<HashMap<(i32, i32, i32, i32, &'static str), isize>> =
+        RefCell::new(HashMap::new());
+}
+
+fn cached_font(fpx: i32, esc: i32, weight: i32, italic: i32, face_name: &'static str) -> isize {
+    FONTS.with(|c| {
+        let mut m = c.borrow_mut();
+        *m.entry((fpx, esc, weight, italic, face_name)).or_insert_with(|| unsafe {
+            let face = utf8_to_wide(face_name);
+            CreateFontW(
+                -fpx, 0, esc, esc, weight, italic as u32, 0, 0, DEFAULT_CHARSET, 0, 0,
+                CLEARTYPE_QUALITY, 0, face.as_ptr(),
+            )
+        })
+    })
 }
 
 fn fill_rect(hdc: HDC, x: i32, y: i32, w: i32, h: i32, hex: u32) {
@@ -754,6 +785,38 @@ mod tests {
     use super::*;
 
     #[test]
+    /// v0.6: рендер в DIB-кэш страницы (как в draw_frame) даёт те же чернила,
+    /// что и прямой рендер, и блит переносит их без потерь.
+    #[test]
+    fn page_cache_renders_ink() {
+        let r = PdfRender::open("tests/fixtures/simple.pdf").unwrap();
+        unsafe {
+            let mut c = crate::win::PageCache::new(400, 400).expect("cache dib");
+            c.clear(0x3A3F4B);
+            r.render_page_into(c.dc, (0, 0, 400, 400), 0, 400.0 / 612.0, 0.0, 0.0);
+            let sl = std::slice::from_raw_parts(c.bits, 400 * 400);
+            let dark = sl.iter().filter(|&&p| (p & 0xFF) < 0x80).count();
+            assert!(dark >= 100, "кэш: тёмных пикселей {dark} — текст не отрисован в кэш");
+            // и обратный путь: BitBlt из кэша в другой DIB
+            let dst_dc = CreateCompatibleDC(0);
+            let mut bmi = BitmapInfoHeader::default();
+            bmi.bi_size = 40;
+            bmi.bi_width = 400;
+            bmi.bi_height = -400;
+            bmi.bi_planes = 1;
+            bmi.bi_bit_count = 32;
+            let mut bits2: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bmp2 = CreateDIBSection(dst_dc, &bmi, 0, &mut bits2, 0, 0);
+            SelectObject(dst_dc, bmp2);
+            BitBlt(dst_dc, 0, 0, 400, 400, c.dc, 0, 0, SRCCOPY);
+            let sl2 = std::slice::from_raw_parts(bits2 as *const u32, 400 * 400);
+            let dark2 = sl2.iter().filter(|&&p| (p & 0xFF) < 0x80).count();
+            assert!(dark2 >= 100, "blit: тёмных пикселей {dark2} — кэш не блитится");
+            DeleteObject(bmp2);
+            DeleteDC(dst_dc);
+        }
+    }
+
     fn render_simple_page_has_ink() {
         let r = PdfRender::open("tests/fixtures/simple.pdf").unwrap();
         unsafe {

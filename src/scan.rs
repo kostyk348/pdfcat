@@ -5,6 +5,7 @@
 use crate::arena::{StringArena, ROOT_SENTINEL};
 use crate::domain::Catalog;
 use crate::ports::{ScanStats, Source};
+#[cfg(test)]
 use std::path::Path;
 
 const PDF_EXT: &[u8] = b".pdf";

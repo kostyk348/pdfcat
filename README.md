@@ -9,6 +9,22 @@
 
 [English below](#english)
 
+## Скорость и интерфейс (v0.6.0)
+
+- **страница больше не перерисовывается на каждый кадр**: растрируется один раз в DIB-кэш,
+  перерисовки окна (мигание каретки, статус, прокрутка списков) блитят готовый растр;
+- **шрифты кэшируются** (HFONT по размеру/начертанию/повороту), отладочные флаги читаются один раз;
+- **старт на большом каталоге**: дерево строится за O(N log N) (было O(N²): 20 000 каталогов /
+  60 000 файлов — 168–195 мс вместо 398–436 мс); граф — из кэша структуры, а не пересканированием
+  всех записей на каждый узел; BM25-индекс грузится один раз в память, а не на каждый Enter;
+- **интерфейс**: Esc больше не закрывает приложение (снимает фокус/чистит поле), Ctrl+F — в поиск,
+  ←/→/Home/End/Delete работают, клик ставит каретку по позиции, колесо скроллит только свой список
+  с ограничением, курсор-рука над кликабельным, исправлен клик по результатам (смещение на строку);
+- **Win7**: сборка `cargo +1.77.2-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-gnu`;
+  GUI-подсистема (нет мелькания консоли; CLI подключается к консоли родителя через AttachConsole);
+  диалог выбора папки с CoInitialize; PE SubsystemVersion 6.0, импорты только из Win7-набора;
+- **CLI**: `pdfcat index [лимит]` появился наконец (README его обещал, а руки не дошли).
+
 ## Превью — основа экрана + картинки JPEG (v0.4.0)
 
 - плитка «Превью PDF» теперь **главная область окна** (~75% ширины); поиск, результаты,
@@ -44,18 +60,21 @@
 |---|---|
 | Скан: 60 каталогов / 360 файлов / 120 PDF | 13 мс |
 | Индексация: 600 страниц / 90 000 токенов / 120 PDF | 205 мс (0,34 мс/страница), линейно |
-| Первый холодный прогон | 3,8 с — Defender real-time на свежих файлах (окружение, не парсер) |
-| Поиск BM25 | 80–100 мкс |
-| Win7-сборка (rustc 1.77.2, `x86_64-pc-windows-gnu`) | exe **514 КБ** |
-| Тесты | 17/17 |
+| Старт + кадр, каталог 20 000 каталогов / 60 000 файлов | **168–195 мс** (v0.5.1: 398–436 мс) |
+| Старт + кадр с превью (40 стр. PDF) | **232–267 мс** (v0.5.1: 561–881 мс) |
+| Поиск BM25 (9 PDF / 8 537 токенов) | 27–44 мкс, индекс в памяти |
+| Win7-сборка (rustc 1.77.2, `x86_64-pc-windows-gnu`) | exe **932 КБ**, GUI-подсистема |
+| Тесты | **27/27** |
 
 ## Честные ограничения парсера
 
-Поддержано: классический xref (+fallback-скан «N G obj»), `/FlateDecode` (свой inflate), literal/hex
-строки, WinAnsi/PDFDocEncoding, **Type0/Identity-H через `/ToUnicode` (bfchar/bfrange) — кириллица
-Word-экспортов**, `/Length` (в т.ч. косвенная).
-Пропускается с причиной: xref/object streams (PDF 1.5+), `/Differences`, LZW/RunLength, шифрованные PDF. Рендер превью: без картинок (DCT), шейдингов и клип-путей — текст и векторные примитивы.
-PDF, сканы без текстового слоя (OCR — этап E6).
+Поддержано: классический xref (+fallback-скан «N G obj»), **xref-потоки и object streams (PDF 1.5+)**,
+`/FlateDecode` (свой inflate), literal/hex строки, WinAnsi/PDFDocEncoding, **Type0/Identity-H через
+`/ToUnicode` (bfchar/bfrange) — кириллица Word-экспортов**, `/Length` (в т.ч. косвенная).
+Рендер превью: текст с позициями/поворотами и начертанием из `/BaseFont`, векторные примитивы,
+клип по MediaBox, **изображения JPEG (DCTDecode)** (baseline, YCbCr/Gray, 4:2:0).
+Пропускается с причиной: `/Differences`, LZW/RunLength, шифрованные PDF, шейдинги, clip-пути,
+встроенные шрифты (замена системными). Сканы без текстового слоя — ищутся только по имени (OCR нет по решению владельца).
 
 ## Запуск
 
@@ -65,8 +84,8 @@ pdfcat.exe index
 pdfcat.exe search "смета вентиляция"
 ```
 
-Сборка: `cargo build --release`; для Win7: `cargo +1.77.2 build --release --target x86_64-pc-windows-gnu`
-(требуется KB2999226 на целевой машине).
+Сборка: `cargo build --release`; для Win7: `cargo +1.77.2-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-gnu`
+(требуется KB2999226 на целевой машине). Примечание: `cargo +1.77.2` без суффикса — это MSVC-тулчейн.
 
 ## Архитектура
 
@@ -92,13 +111,27 @@ E4 — параллельная индексация + mmap-индекс; E5 —
 - **Strict rule: the network drive is never written to** — the catalog (`catalog.pdfcat`, `PDFCAT 1`)
   and the index (`index.pdfcat`, `PDFBM25 1`) are stored locally only.
 
-Benchmarks (real runs, warm cache): scan 360 files / 120 PDFs in **13 ms**; index 600 pages /
-90 000 tokens in **205 ms** (linear); BM25 query **80–100 µs**; Win7 build (rustc 1.77.2,
-`x86_64-pc-windows-gnu`) — **514 KB** exe; **17/17 tests**.
+What's new in v0.6.0: the page is rasterised once into a DIB cache and blitted on repaints; fonts
+are cached (HFONT) and debug env flags are read once; startup tree is O(N log N) instead of O(N²)
+(20 000 dirs / 60 000 files: 168–195 ms vs 398–436 ms), the graph cache replaces per-node full scans,
+and the BM25 index is loaded once into memory instead of on every Enter. UI fixes: Esc no longer
+quits (clears focus/query), Ctrl+F focuses search, arrows/Home/End/Delete work, click positions the
+caret, wheel scrolls only its own list with clamping, hand cursor over clickable items, results
+click offset fixed. Win7 build — GUI subsystem, SubsystemVersion 6.0, Win7-only imports;
+`cargo +1.77.2-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-gnu`. New CLI:
+`pdfcat index [limit]`.
 
-Supported PDF subset: classic xref + "N G obj" fallback scan, FlateDecode (own inflate), literal/hex
-strings, WinAnsi/PDFDocEncoding, Type0/Identity-H via /ToUnicode (bfchar/bfrange — Cyrillic from
-Word exports), /Length (incl. indirect). Skipped with reason: PDF 1.5+ xref/object streams,
-/Differences, LZW/RunLength, encrypted files, scans without a text layer (OCR = E6).
+Benchmarks (real runs, warm cache): scan 360 files / 120 PDFs in **13 ms**; index 600 pages /
+90 000 tokens in **205 ms** (linear); startup + frame on 20 000 dirs / 60 000 files **168–195 ms**;
+startup with a 40-page preview **232–267 ms**; BM25 query **27–44 µs**; Win7 build (rustc 1.77.2,
+`x86_64-pc-windows-gnu`) — **932 KB** exe; **27/27 tests**.
+
+Supported PDF subset: classic xref + "N G obj" fallback scan, **xref streams and object streams
+(PDF 1.5+)**, FlateDecode (own inflate), literal/hex strings, WinAnsi/PDFDocEncoding, Type0/Identity-H
+via /ToUnicode (bfchar/bfrange — Cyrillic from Word exports), /Length (incl. indirect). Preview
+renderer: positioned text with 90° rotations and /BaseFont styles, vector primitives, MediaBox
+clipping, **JPEG (DCTDecode) images**. Skipped with reason: /Differences, LZW/RunLength, encrypted
+files, shadings, clip paths, embedded fonts (system substitution); scans without a text layer
+(search by name only, no OCR by owner's decision).
 
 MIT. Docs: `docs/pdfcat-solution.md` (RU).

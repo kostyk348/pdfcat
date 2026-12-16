@@ -24,6 +24,8 @@ pub const WS_VISIBLE: u32 = 0x1000_0000;
 pub const CS_HREDRAW: u32 = 0x0002;
 pub const CS_VREDRAW: u32 = 0x0001;
 pub const IDC_ARROW: *const u16 = 32512 as *const u16;
+pub const IDC_HAND: *const u16 = 32649 as *const u16;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 
 pub const WM_DESTROY: u32 = 0x0002;
@@ -147,6 +149,7 @@ extern "system" {
     pub fn InvalidateRect(hwnd: HWND, r: *const Rect, erase: i32) -> i32;
     pub fn GetClientRect(hwnd: HWND, r: *mut Rect) -> i32;
     pub fn LoadCursorW(inst: HINSTANCE, name: *const u16) -> isize;
+    pub fn SetCursor(cursor: isize) -> isize;
     pub fn SetFocus(hwnd: HWND) -> HWND;
     pub fn BeginPaint(hwnd: HWND, ps: *mut PaintStruct) -> HDC;
     pub fn EndPaint(hwnd: HWND, ps: *const PaintStruct) -> i32;
@@ -209,6 +212,46 @@ extern "system" {
 extern "system" {
     pub fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
     pub fn GetModuleFileNameW(inst: HINSTANCE, buf: *mut u16, max: u32) -> u32;
+    fn AttachConsole(pid: u32) -> i32;
+    fn SetStdHandle(which: u32, h: isize) -> i32;
+    fn GetStdHandle(which: u32) -> isize;
+    fn CreateFileW(
+        name: *const u16, access: u32, share: u32, sec: *mut c_void,
+        disp: u32, flags: u32, tmpl: isize,
+    ) -> isize;
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+    fn CoTaskMemFree(p: *mut c_void);
+}
+
+/// Для CLI-команд из GUI-сборки (windows_subsystem = windows): подключиться к
+/// консоли родителя (cmd) и выдать её stdout/stderr. Иначе вывод в никуда (v0.6).
+pub fn attach_parent_console() {
+    unsafe {
+        // Если stdout уже перенаправлен (pipe/файл из bash/cmd) — не трогаем.
+        let cur = GetStdHandle(0xFFFF_FFF5);
+        if cur != 0 && cur != -1 {
+            return;
+        }
+        // ATTACH_PARENT_PROCESS = 0xFFFFFFFF
+        if AttachConsole(0xFFFF_FFFF) != 0 {
+            let name = utf8_to_wide("CONOUT$");
+            // GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|WRITE, OPEN_EXISTING
+            let h = CreateFileW(name.as_ptr(), 0xC000_0000, 3, std::ptr::null_mut(), 3, 0, 0);
+            if h != -1 && h != 0 {
+                SetStdHandle(0xFFFF_FFF5, h); // STD_OUTPUT_HANDLE = -11
+                SetStdHandle(0xFFFF_FFF4, h); // STD_ERROR_HANDLE = -12
+            }
+        }
+    }
+}
+
+/// Ctrl сейчас зажат? (для Ctrl+F в поле поиска)
+pub fn ctrl_down() -> bool {
+    unsafe { GetKeyState(0x11) < 0 }
 }
 
 #[link(name = "shell32")]
@@ -274,7 +317,95 @@ pub struct Ctx {
     pub h: i32,
     pub fonts: Fonts,
     pub caret_visible: bool,
+    /// Кэш растрированной страницы PDF (v0.6): перерисовки окна блитят готовый
+    /// DIB вместо повторного рендера страницы (каретка/статус/ходьба по спискам).
+    pub pv_cache: Option<PageCache>,
+    /// Последняя позиция мыши (для смены курсора в WM_SETCURSOR).
+    pub mouse: (i32, i32),
 }
+
+/// Кэш растрированной страницы: DIB того же формата, что и окно (BGRA top-down).
+pub struct PageCache {
+    pub doc: u32,
+    pub page: usize,
+    pub zoom_bits: u64,
+    pub offx_bits: u64,
+    pub offy_bits: u64,
+    pub w: i32,
+    pub h: i32,
+    pub dc: HDC,
+    pub bmp: HBITMAP,
+    pub old: HGDIOBJ,
+    pub bits: *mut u32,
+}
+
+impl PageCache {
+    pub unsafe fn new(w: i32, h: i32) -> Option<PageCache> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let dc = CreateCompatibleDC(0);
+        if dc == 0 {
+            return None;
+        }
+        let mut bmi = BitmapInfoHeader::default();
+        bmi.bi_size = 40;
+        bmi.bi_width = w;
+        bmi.bi_height = -h;
+        bmi.bi_planes = 1;
+        bmi.bi_bit_count = 32;
+        bmi.bi_compression = 0;
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let bmp = CreateDIBSection(dc, &bmi, 0, &mut bits, 0, 0);
+        if bmp == 0 || bits.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        let old = SelectObject(dc, bmp);
+        Some(PageCache {
+            doc: u32::MAX,
+            page: usize::MAX,
+            zoom_bits: 0,
+            offx_bits: 0,
+            offy_bits: 0,
+            w,
+            h,
+            dc,
+            bmp,
+            old,
+            bits: bits as *mut u32,
+        })
+    }
+
+    /// Залить весь кэш цветом (0xRRGGBB → BGRA в памяти DIB).
+    pub unsafe fn clear(&self, hex: u32) {
+        let pix = ((hex & 0xFF) << 16) | (hex & 0xFF00) | ((hex >> 16) & 0xFF);
+        let n = (self.w as usize) * (self.h as usize);
+        if !self.bits.is_null() {
+            std::slice::from_raw_parts_mut(self.bits, n).fill(pix);
+        }
+    }
+
+    pub fn key_matches(&self, doc: u32, page: usize, zoom: f64, offx: f64, offy: f64, w: i32, h: i32) -> bool {
+        self.doc == doc
+            && self.page == page
+            && self.zoom_bits == zoom.to_bits()
+            && self.offx_bits == offx.to_bits()
+            && self.offy_bits == offy.to_bits()
+            && self.w == w
+            && self.h == h
+    }
+
+    pub fn set_key(&mut self, doc: u32, page: usize, zoom: f64, offx: f64, offy: f64) {
+        self.doc = doc;
+        self.page = page;
+        self.zoom_bits = zoom.to_bits();
+        self.offx_bits = offx.to_bits();
+        self.offy_bits = offy.to_bits();
+    }
+}
+
+impl Drop for Ctx { fn drop(&mut self) { if let Some(c) = self.pv_cache.take() { unsafe { SelectObject(c.dc, c.old); DeleteObject(c.bmp); DeleteDC(c.dc); } } } }
 
 pub struct Fonts {
     pub h13: HFONT,
@@ -358,8 +489,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_KEYDOWN => {
                 on_key(c, wp);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
-                if wp == VK_ESCAPE {
-                    PostQuitMessage(0);
+                0
+            }
+            WM_MOUSEMOVE => {
+                // Позиция мыши для WM_SETCURSOR (курсор-рука над кликабельным, v0.6).
+                let x = (lp & 0xFFFF) as i32;
+                let y = ((lp >> 16) & 0xFFFF) as i32;
+                c.mouse = (x, y);
+                let want_hand = crate::ui::hit_clickable(&c.ui, x, y);
+                let cur = LoadCursorW(0, if want_hand { IDC_HAND } else { IDC_ARROW });
+                if cur != 0 {
+                    SetCursor(cur);
                 }
                 0
             }
@@ -469,6 +609,9 @@ pub fn db_dir() -> std::path::PathBuf {
 /// Диалог выбора папки (SHBrowseForFolderW) → Option<String>.
 pub fn pick_folder(hwnd: HWND) -> Option<String> {
     unsafe {
+        // v0.6: shell-диалог на Win7 требует инициализации COM в этом потоке.
+        // COINIT_APARTMENTTHREADED = 0x2; S_OK/S_FALSE — оба ок.
+        let _ = CoInitializeEx(std::ptr::null_mut(), 0x2);
         let mut name = [0u16; 2048];
         let title = utf8_to_wide("Выберите сетевой диск или папку:");
         let mut bi: BrowseInfoW = std::mem::zeroed();
@@ -482,6 +625,7 @@ pub fn pick_folder(hwnd: HWND) -> Option<String> {
         }
         let mut path = [0u16; 1024];
         let ok = SHGetPathFromIDListW(pidl, path.as_mut_ptr());
+        CoTaskMemFree(pidl as *mut c_void);
         if ok == 0 {
             return None;
         }
@@ -524,6 +668,8 @@ pub fn render_to_bmp(w: i32, h: i32, ui: UiState, path: &str) -> bool {
             h,
             fonts,
             caret_visible: true,
+            pv_cache: None,
+            mouse: (0, 0),
         };
         c.ui.resize(w, h);
         draw_frame(&mut c);
@@ -608,6 +754,8 @@ pub fn run_gui() -> i32 {
             h: win_h,
             fonts: Fonts::new(),
             caret_visible: true,
+            pv_cache: None,
+            mouse: (0, 0),
         });
         CTX = Box::into_raw(ctx);
 
@@ -649,4 +797,5 @@ extern "system" {
     #[link_name = "SystemParametersInfoA"]
     fn system_parameters_info_a(action: u32, param: u32, pv: *mut c_void, init: u32) -> i32;
     fn FreeConsole() -> i32;
+    pub fn GetKeyState(vk: i32) -> i16;
 }

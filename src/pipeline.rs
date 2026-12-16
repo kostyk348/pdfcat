@@ -8,7 +8,6 @@ use crate::scan::FsScanner;
 use crate::ports::Source;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 
 const MAX_PDF_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -63,13 +62,25 @@ pub fn index_catalog(
     threads: usize,
     progress: &std::sync::Mutex<String>,
 ) -> Result<PipelineStats, String> {
+    index_catalog_lim(db, threads, 0, progress)
+}
+
+/// Индексация с лимитом (`limit = 0` — все записи; иначе первые N).
+/// CLI: `pdfcat index [лимит]` — обещано README, добавлено в v0.6.
+pub fn index_catalog_lim(
+    db: &Path,
+    threads: usize,
+    limit: usize,
+    progress: &std::sync::Mutex<String>,
+) -> Result<PipelineStats, String> {
     let cat = Catalog::load(db.join("catalog.pdfcat").to_string_lossy().as_ref())
         .map_err(|e| format!("нет каталога ({e}); сначала скан"))?;
     let t1 = std::time::Instant::now();
-    let n = cat.entries.len();
-    if n == 0 {
+    let n_all = cat.entries.len();
+    if n_all == 0 {
         return Err("каталог пуст".into());
     }
+    let n = if limit > 0 { limit.min(n_all) } else { n_all };
     let nthreads = threads.clamp(1, 16);
     let chunk = (n + nthreads - 1) / nthreads.max(1);
     let mut partials: Vec<Bm25> = Vec::new();

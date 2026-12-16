@@ -4,10 +4,7 @@
 use crate::arena::ROOT_SENTINEL;
 use crate::bm25::Bm25;
 use crate::domain::Catalog;
-use crate::pdf::PdfExtractor;
-use crate::ports::{Searcher, TextExtractor};
-use crate::scan::FsScanner;
-use crate::ports::Source;
+use crate::ports::Searcher;
 use crate::win::*;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -77,6 +74,8 @@ pub struct UiState {
     pub pv_btn_prev: (i32, i32, i32, i32),
     pub pv_btn_next: (i32, i32, i32, i32),
     pub catalog: Catalog,
+    /// Кэш BM25-индекса: раньше грузился с диска на каждый Enter (v0.6).
+    pub index: Option<Bm25>,
     pub index_loaded: bool,
     pub db: PathBuf,
     pub scroll_tree: i32,
@@ -84,6 +83,9 @@ pub struct UiState {
     pub scroll_preview: i32,
     pub status: String,
     pub reload_requested: bool,
+    /// Кэш структуры графа (v0.6): parent → дети-каталоги (по имени), parent → первые файлы.
+    pub graph_dirs: Option<std::collections::HashMap<u32, Vec<u32>>>,
+    pub graph_files: Option<std::collections::HashMap<u32, Vec<u32>>>,
     pub stats: Stats,
     pub tree: Vec<TreeItem>,
     pub w: i32,
@@ -127,6 +129,7 @@ impl UiState {
             pv_btn_prev: (0, 0, 0, 0),
             pv_btn_next: (0, 0, 0, 0),
             catalog: Catalog::load(cat_path.to_str().unwrap_or("catalog.pdfcat")).unwrap_or_default(),
+            index: None,
             index_loaded: idx_path.exists(),
             db: db.to_path_buf(),
             scroll_tree: 0,
@@ -134,6 +137,8 @@ impl UiState {
             scroll_preview: 0,
             status: String::new(),
             reload_requested: false,
+            graph_dirs: None,
+            graph_files: None,
             stats: Stats::default(),
             tree: Vec::new(),
             w: 1440,
@@ -167,61 +172,60 @@ impl UiState {
     }
 
     pub fn rebuild_tree(&mut self) {
-        let mut items = Vec::new();
-        let root = self.catalog.root;
-        if root != ROOT_SENTINEL {
-            let mut stack: Vec<(u32, u32)> = vec![(root, 0)]; // (dir, depth)
-            // DFS в порядке имён
-            let mut dirs_sorted: Vec<(u32, u32, String)> = Vec::new();
-            let mut files_of: std::collections::HashMap<u32, Vec<(u32, String)>> = std::collections::HashMap::new();
-            for d in 0..self.catalog.dirs.len() as u32 {
-                let (o, l) = self.catalog.dirs.path[d as usize];
-                let full = self.catalog.arena.get(o, l).to_string();
-                let name = if d == self.catalog.root { full.clone() } else { leaf(&full).to_string() };
-                dirs_sorted.push((d, self.catalog.dirs.parent[d as usize], name));
-            }
-            for e in 0..self.catalog.entries.len() as u32 {
-                let (o, l) = self.catalog.entries.name[e as usize];
-                let name = self.catalog.arena.get(o, l).to_string();
-                files_of.entry(self.catalog.entries.parent[e as usize]).or_default().push((e, name));
-            }
-            for v in files_of.values_mut() {
-                v.sort_by(|a, b| a.1.cmp(&b.1));
-            }
-            dirs_sorted.sort_by(|a, b| a.2.cmp(&b.2));
-            // Обход: flatten в порядке имени, dir → его файлы → его дети
-            struct Frame {
-                dir: u32,
-                depth: u32,
-                name: String,
-            }
-            let mut next_stack: Vec<Frame> = Vec::new();
-            if let Some((rid, _, rname)) = dirs_sorted.iter().find(|x| x.0 == root) {
-                next_stack.push(Frame { dir: *rid, depth: 0, name: rname.clone() });
-            }
-            let mut push_order: Vec<Frame> = Vec::new();
-            while let Some(f) = next_stack.pop() {
-                push_order.push(Frame { dir: f.dir, depth: f.depth, name: f.name.clone() });
-                let mut kids: Vec<&(u32, u32, String)> =
-                    dirs_sorted.iter().filter(|x| x.1 == f.dir).collect();
-                kids.sort_by(|a, b| a.2.cmp(&b.2));
-                for k in kids.into_iter().rev() {
-                    next_stack.push(Frame { dir: k.0, depth: f.depth + 1, name: k.2.clone() });
-                }
-            }
-            for f in push_order {
-                items.push(TreeItem::Dir { dir_id: f.dir, depth: f.depth, name: f.name.clone() });
-                if let Some(files) = files_of.get(&f.dir) {
-                    for (id, name) in files {
-                        items.push(TreeItem::File { doc_id: *id, depth: f.depth + 1, name: name.clone() });
-                    }
-                }
-            }
-        }
-        self.tree = items;
+        self.tree = tree_items(&self.catalog);
         self.stats.dirs = self.catalog.dirs.len() as u32;
         self.stats.files = self.catalog.entries.len() as u32;
     }
+}
+
+/// Плоский список дерева каталога: DFS в порядке имён (каталог → его файлы → его дети).
+/// v0.6: O(N log N) — раньше O(N²) (фильтр по всем каталогам на каждый узел).
+pub fn tree_items(cat: &Catalog) -> Vec<TreeItem> {
+    let mut items = Vec::new();
+    let root = cat.root;
+    if root == ROOT_SENTINEL {
+        return items;
+    }
+    let n_dirs = cat.dirs.len();
+    let n_files = cat.entries.len();
+    let mut names: Vec<String> = Vec::with_capacity(n_dirs);
+    for d in 0..n_dirs as u32 {
+        let (o, l) = cat.dirs.path[d as usize];
+        let full = cat.arena.get(o, l);
+        names.push(if d == cat.root { full.to_string() } else { leaf(full).to_string() });
+    }
+    let mut dir_kids: Vec<Vec<u32>> = vec![Vec::new(); n_dirs];
+    for d in 0..n_dirs as u32 {
+        let p = cat.dirs.parent[d as usize];
+        if p != ROOT_SENTINEL && (p as usize) < n_dirs {
+            dir_kids[p as usize].push(d);
+        }
+    }
+    for v in dir_kids.iter_mut() {
+        v.sort_by(|a, b| names[*a as usize].cmp(&names[*b as usize]));
+    }
+    let mut file_kids: Vec<Vec<(u32, String)>> = vec![Vec::new(); n_dirs];
+    for e in 0..n_files as u32 {
+        let p = cat.entries.parent[e as usize];
+        if (p as usize) < n_dirs {
+            let (o, l) = cat.entries.name[e as usize];
+            file_kids[p as usize].push((e, cat.arena.get(o, l).to_string()));
+        }
+    }
+    for v in file_kids.iter_mut() {
+        v.sort_by(|a, b| a.1.cmp(&b.1));
+    }
+    let mut stack: Vec<(u32, u32)> = vec![(root, 0)];
+    while let Some((d, depth)) = stack.pop() {
+        items.push(TreeItem::Dir { dir_id: d, depth, name: names[d as usize].clone() });
+        for (id, name) in &file_kids[d as usize] {
+            items.push(TreeItem::File { doc_id: *id, depth: depth + 1, name: name.clone() });
+        }
+        for k in dir_kids[d as usize].iter().rev() {
+            stack.push((*k, depth + 1));
+        }
+    }
+    items
 }
 
 // ---------------------------------------------------------------- ввод
@@ -253,7 +257,14 @@ pub fn on_click(c: &mut Ctx, x: i32, y: i32) {
     let (sx, sy, sw, sh) = ui.r_search;
     if x >= sx && x < sx + sw && y >= sy && y < sy + sh {
         ui.focus = Focus::Search;
-        ui.caret = ui.query.len();
+        // Каретка по позиции клика (ширина символа 15pt ≈ 9 px — как text_w).
+        let rel = (x - (sx + 20)).max(0) as usize;
+        let mut want = rel / 9;
+        let chars = ui.query.chars().count();
+        if want > chars {
+            want = chars;
+        }
+        ui.caret = ui.query.char_indices().nth(want).map(|(i, _)| i).unwrap_or(ui.query.len());
         return;
     }
     let (tx, ty, tw, th) = ui.r_tree;
@@ -276,7 +287,7 @@ pub fn on_click(c: &mut Ctx, x: i32, y: i32) {
     let (rx, ry, rw, rh) = ui.r_results;
     if x >= rx && x < rx + rw && y >= ry && y < ry + rh {
         ui.focus = Focus::None;
-        let row_h = 26;
+        let row_h = 24; // как в отрисовке draw_frame (раньше 26 — клик промахивался)
         let idx = ((y - ry - 34 + ui.scroll_results) / row_h) as isize;
         if idx >= 0 && (idx as usize) < ui.results.len() {
             let doc = ui.results[idx as usize].0;
@@ -322,7 +333,7 @@ pub fn on_dbl_click(c: &mut Ctx, x: i32, y: i32) {
     }
     let (rx, ry, rw, rh) = ui.r_results;
     if x >= rx && x < rx + rw && y >= ry && y < ry + rh {
-        let idx = ((y - ry - 34 + ui.scroll_results) / row_h) as isize;
+        let idx = ((y - ry - 34 + ui.scroll_results) / 24) as isize;
         if idx >= 0 && (idx as usize) < ui.results.len() {
             let doc = ui.results[idx as usize].0;
             let path = ui.catalog.entry_path(doc).to_string();
@@ -334,24 +345,49 @@ pub fn on_dbl_click(c: &mut Ctx, x: i32, y: i32) {
 
 pub fn on_wheel(c: &mut Ctx, x: i32, y: i32, delta: i32) {
     let ui = &mut c.ui;
-    let (sx, sy, sw, sh) = ui.r_search;
-    if x >= sx && x < sx + sw && y >= sy && y < sy + sh {
-        return;
-    }
-    let (tx, ty, _tw, _th) = ui.r_tree;
-    if x >= tx && y >= ty {
-        ui.scroll_tree = (ui.scroll_tree - delta * 44).max(0);
-        return;
-    }
-    let (rx, ry, _rw, _rh) = ui.r_results;
-    if x >= rx && y >= ry {
-        if y >= ui.r_preview.1 && ui.pv.is_some() {
-            // колесо над канвасом — прокрутка страницы
-            ui.pv.as_mut().unwrap().scroll(delta as f64 * 80.0);
-            return;
+    let inside = |r: (i32, i32, i32, i32)| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3;
+    if inside(ui.r_preview) {
+        if let Some(pv) = ui.pv.as_mut() {
+            pv.scroll(delta as f64 * 80.0);
         }
-        ui.scroll_results = (ui.scroll_results - delta * 44).max(0);
+        return;
     }
+    if inside(ui.r_tree) {
+        let max = (ui.tree.len() as i32 * 22 - (ui.r_tree.3 - 40)).max(0);
+        ui.scroll_tree = (ui.scroll_tree - delta * 44).clamp(0, max);
+        return;
+    }
+    if inside(ui.r_results) {
+        let max = (ui.results.len() as i32 * 24 - (ui.r_results.3 - 40)).max(0);
+        ui.scroll_results = (ui.scroll_results - delta * 44).clamp(0, max);
+    }
+}
+
+/// Курсор-рука: точка (x,y) над кликабельным элементом
+/// строки дерева/результатов, кнопки листания) — для WM_MOUSEMOVE (v0.6).
+pub fn hit_clickable(ui: &UiState, x: i32, y: i32) -> bool {
+    let inside = |r: (i32, i32, i32, i32)| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3;
+    for r in [ui.btn_mode_tree, ui.btn_mode_graph, ui.btn_scan, ui.btn_index, ui.r_search] {
+        if inside(r) {
+            return true;
+        }
+    }
+    if inside(ui.r_tree) {
+        let idx = ((y - ui.r_tree.1 - 34 + ui.scroll_tree) / 22) as isize;
+        if idx >= 0 && (idx as usize) < ui.tree.len() {
+            return true;
+        }
+    }
+    if inside(ui.r_results) {
+        let idx = ((y - ui.r_results.1 - 34 + ui.scroll_results) / 24) as isize;
+        if idx >= 0 && (idx as usize) < ui.results.len() {
+            return true;
+        }
+    }
+    if inside(ui.pv_btn_prev) || inside(ui.pv_btn_next) {
+        return true;
+    }
+    false
 }
 
 pub fn on_char(c: &mut Ctx, ch: u32) {
@@ -382,11 +418,59 @@ pub fn on_char(c: &mut Ctx, ch: u32) {
     }
 }
 
+/// Граница предыдущего UTF-8 символа (для ← и Backspace).
+fn prev_boundary(s: &str, mut b: usize) -> usize {
+    b = b.min(s.len());
+    if b == 0 { return 0; }
+    b -= 1;
+    while b > 0 && !s.is_char_boundary(b) { b -= 1; }
+    b
+}
+
+/// Граница следующего UTF-8 символа (для → и Delete).
+fn next_boundary(s: &str, mut b: usize) -> usize {
+    b = b.min(s.len());
+    if b >= s.len() { return s.len(); }
+    b += 1;
+    while b < s.len() && !s.is_char_boundary(b) { b += 1; }
+    b
+}
+
 pub fn on_key(c: &mut Ctx, vk: WPARAM) {
     let ui = &mut c.ui;
+    // Ctrl+F — фокус в поле поиска (обещано статусной строкой, v0.6).
+    if vk == 0x46 && crate::win::ctrl_down() {
+        ui.focus = Focus::Search;
+        ui.caret = ui.query.len();
+        return;
+    }
+    if ui.focus == Focus::Search {
+        match vk {
+            VK_LEFT => { ui.caret = prev_boundary(&ui.query, ui.caret); return; }
+            VK_RIGHT => { ui.caret = next_boundary(&ui.query, ui.caret); return; }
+            VK_HOME => { ui.caret = 0; return; }
+            VK_END => { ui.caret = ui.query.len(); return; }
+            VK_DELETE => {
+                if ui.caret < ui.query.len() {
+                    let b = next_boundary(&ui.query, ui.caret);
+                    ui.query.replace_range(ui.caret..b, "");
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
     match vk {
-        VK_RETURN if ui.focus == Focus::Search => run_search(ui),
-        VK_BACK | VK_DELETE if ui.focus != Focus::Search => {}
+        VK_RETURN => {} // Enter в поле идёт через WM_CHAR (0x0D) — без двойного поиска
+        VK_ESCAPE => {
+            // v0.6: Esc больше НЕ закрывает приложение: снимает фокус/чистит поле.
+            if ui.focus == Focus::Search {
+                ui.focus = Focus::None;
+            } else if !ui.query.is_empty() {
+                ui.query.clear();
+                ui.caret = 0;
+            }
+        }
         VK_PRIOR | VK_NEXT => {
             if let Some(pv) = ui.pv.as_mut() {
                 pv.page_step(if vk == VK_NEXT { 1 } else { -1 });
@@ -426,11 +510,17 @@ pub fn run_search(ui: &mut UiState) {
     if q.trim().is_empty() {
         return;
     }
-    let idx_path = ui.db.join("index.pdfcat");
     ui.scroll_results = 0;
-    if let Ok(idx) = Bm25::load(idx_path.to_str().unwrap_or("index.pdfcat")) {
+    // v0.6: индекс грузится один раз в память (раньше Bm25::load с диска на каждый Enter).
+    if ui.index.is_none() {
+        let idx_path = ui.db.join("index.pdfcat");
+        ui.index = Bm25::load(idx_path.to_str().unwrap_or("index.pdfcat")).ok();
+    }
+    if let Some(idx) = ui.index.as_ref() {
+        let t0 = std::time::Instant::now();
         ui.results = idx.search(&q, 100).into_iter().map(|h| (h.doc_id, h.score)).collect();
-        ui.set_status(&format!("BM25 «{}»: {} результатов", q, ui.results.len()));
+        let us = t0.elapsed().as_micros();
+        ui.set_status(&format!("BM25 «{}»: {} результатов · {} мкс", q, ui.results.len(), us));
         if let Some(first) = ui.results.first() {
             ui.selected = Some(first.0);
             load_preview(ui, first.0);
@@ -611,7 +701,10 @@ pub fn draw_frame(ctx: &mut Ctx) {
             ctx.ui.catalog = c;
             ctx.ui.rebuild_tree();
         }
+        ctx.ui.index = None; // индекс мог перестроиться — перечитаем лениво
         ctx.ui.index_loaded = ctx.ui.db.join("index.pdfcat").exists();
+        ctx.ui.graph_dirs = None;
+        ctx.ui.graph_files = None;
     }
     let w = ctx.w;
     let h = ctx.h;
@@ -694,17 +787,40 @@ pub fn draw_frame(ctx: &mut Ctx) {
                 let cy = y + 62;
                 let cw = wid - 16;
                 let ch = hei - 72;
-                fill(ctx, cx, cy, cw, ch, 0x3A3F4B);
                 let (ptw, pth) = pv.media_pt(pv_page);
                 let zoom = if pv_zoom > 0.0 { pv_zoom } else { (cw as f64 - 16.0) / ptw };
-                unsafe {
-                    let rgn = CreateRectRgn(cx, cy, cx + cw, cy + ch);
-                    SelectClipRgn(ctx.mem_dc, rgn);
-                    DeleteObject(rgn);
+                // v0.6: страница рендерится один раз в DIB-кэш; перерисовки окна
+                // (каретка, статус, скролл списков) блитят готовый растр вместо
+                // повторной растеризации (раньше — рендер на каждый WM_PAINT).
+                let doc_key = ctx.ui.selected.unwrap_or(u32::MAX);
+                let (need_new, need_recreate) = match ctx.pv_cache.as_ref() {
+                    None => (true, true),
+                    Some(c) => (
+                        !c.key_matches(doc_key, pv_page, zoom, pv_offx, pv_offy, cw, ch),
+                        c.w != cw || c.h != ch,
+                    ),
+                };
+                if need_new {
+                    if need_recreate {
+                        if let Some(c) = ctx.pv_cache.take() {
+                            unsafe {
+                                SelectObject(c.dc, c.old);
+                                DeleteObject(c.bmp);
+                                DeleteDC(c.dc);
+                            }
+                        }
+                        ctx.pv_cache = unsafe { PageCache::new(cw, ch) };
+                    }
+                    if let Some(c) = ctx.pv_cache.as_mut() {
+                        unsafe { c.clear(0x3A3F4B); }
+                        pv.render_page_into(c.dc, (0, 0, cw, ch), pv_page, zoom, pv_offx, pv_offy);
+                        c.set_key(doc_key, pv_page, zoom, pv_offx, pv_offy);
+                    }
                 }
-                pv.render_page_into(ctx.mem_dc, (cx, cy, cw, ch), pv_page, zoom, pv_offx, pv_offy);
-                unsafe {
-                    SelectClipRgn(ctx.mem_dc, 0);
+                if let Some(c) = ctx.pv_cache.as_ref() {
+                    unsafe {
+                        BitBlt(ctx.mem_dc, cx, cy, cw, ch, c.dc, 0, 0, SRCCOPY);
+                    }
                 }
                 let content_h = pth * zoom;
                 if content_h > ch as f64 {
@@ -884,34 +1000,57 @@ fn draw_tree(ctx: &mut Ctx, t: &Tile) {
 
 fn draw_graph(ctx: &mut Ctx, t: &Tile) {
     // Слоистый граф: уровень = глубина каталога; PDF — точки под узлом каталога.
-    let mut levels: std::collections::HashMap<u32, Vec<(u32, String)>> = std::collections::HashMap::new();
-    for d in 0..ctx.ui.catalog.dirs.len() as u32 {
-        let (o, l) = ctx.ui.catalog.dirs.path[d as usize];
-        let name = ctx.ui.catalog.arena.get(o, l).to_string();
-        levels.entry(ctx.ui.catalog.dirs.parent[d as usize]).or_default().push((d, name));
-    }
     let root = ctx.ui.catalog.root;
     if root == ROOT_SENTINEL {
         text(ctx, t.x + 20, t.y + 60, "каталог пуст — нажмите «Сканировать…»", 13, FW_NORMAL, MUTED);
         return;
     }
+    // v0.6: структура графа кэшируется. Раньше на КАЖДЫЙ кадр строилась карта
+    // уровней и для каждого узла сканировались все записи — O(N²) на больших каталогах.
+    if ctx.ui.graph_dirs.is_none() {
+        let n_dirs = ctx.ui.catalog.dirs.len() as u32;
+        let mut by_parent: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+        for d in 0..n_dirs {
+            let p = ctx.ui.catalog.dirs.parent[d as usize];
+            by_parent.entry(p).or_default().push(d);
+        }
+        for v in by_parent.values_mut() {
+            v.sort_by(|a, b| {
+                let (oa, la) = ctx.ui.catalog.dirs.path[*a as usize];
+                let (ob, lb) = ctx.ui.catalog.dirs.path[*b as usize];
+                ctx.ui.catalog.arena.get(oa, la).cmp(ctx.ui.catalog.arena.get(ob, lb))
+            });
+        }
+        let mut files: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+        for e in 0..ctx.ui.catalog.entries.len() as u32 {
+            let p = ctx.ui.catalog.entries.parent[e as usize];
+            let v = files.entry(p).or_default();
+            if v.len() < 8 {
+                v.push(e);
+            }
+        }
+        ctx.ui.graph_dirs = Some(by_parent);
+        ctx.ui.graph_files = Some(files);
+    }
     let mut cy = t.y + 50 - ctx.ui.scroll_tree;
     let mut frontier: Vec<(u32, i32)> = vec![(root, t.x + t.w / 2)];
     let mut depth = 0u32;
     while !frontier.is_empty() && cy < t.y + t.h {
-        let next: Vec<(u32, i32)> = frontier
-            .iter()
-            .flat_map(|&(d, px)| {
-                let mut kids: Vec<(u32, String)> = levels.get(&d).cloned().unwrap_or_default();
-                kids.sort_by(|a, b| a.1.cmp(&b.1));
-                let n = kids.len().max(1) as i32;
-                let spread = (t.w - 80).min(140 * n);
-                let ids: Vec<u32> = kids.into_iter().map(|(kd, _)| kd).collect();
-                ids.into_iter().enumerate().map(move |(i, kd)| {
-                    (kd, px - spread / 2 + (spread / n) * i as i32 + spread / (2 * n))
-                })
-            })
-            .collect();
+        let mut next: Vec<(u32, i32)> = Vec::new();
+        for &(d, px) in &frontier {
+            let kids: Vec<u32> = ctx
+                .ui
+                .graph_dirs
+                .as_ref()
+                .and_then(|m| m.get(&d))
+                .cloned()
+                .unwrap_or_default();
+            let n = kids.len().max(1) as i32;
+            let spread = (t.w - 80).min(140 * n);
+            for (i, kd) in kids.iter().enumerate() {
+                next.push((*kd, px - spread / 2 + (spread / n) * i as i32 + spread / (2 * n)));
+            }
+        }
         // линии к детям (до узлов, чтобы узлы лежали сверху)
         for &(kd, kx) in &next {
             let parent = ctx.ui.catalog.dirs.parent[kd as usize];
@@ -926,18 +1065,18 @@ fn draw_graph(ctx: &mut Ctx, t: &Tile) {
             }
         }
         for &(d, px) in &frontier {
-            // PDF каталога — точки в ряду под узлом (до 8)
-            let mut dots = 0;
-            for id in 0..ctx.ui.catalog.entries.len() as u32 {
-                if dots >= 8 {
-                    break;
-                }
-                if ctx.ui.catalog.entries.parent[id as usize] == d {
-                    let selected = ctx.ui.selected == Some(id);
-                    let dot_x = px - 8 * 5 + dots * 12;
-                    fill(ctx, dot_x, cy + 34, 8, 8, if selected { ACCENT } else { OK });
-                    dots += 1;
-                }
+            // PDF каталога — точки в ряду под узлом (до 8), из кэша
+            let fids: Vec<u32> = ctx
+                .ui
+                .graph_files
+                .as_ref()
+                .and_then(|m| m.get(&d))
+                .cloned()
+                .unwrap_or_default();
+            for (dots, id) in fids.iter().enumerate() {
+                let selected = ctx.ui.selected == Some(*id);
+                let dot_x = px - 8 * 5 + dots as i32 * 12;
+                fill(ctx, dot_x, cy + 34, 8, 8, if selected { ACCENT } else { OK });
             }
             let (o, l) = ctx.ui.catalog.dirs.path[d as usize];
             let name = leaf(ctx.ui.catalog.arena.get(o, l));
@@ -957,7 +1096,63 @@ fn draw_graph(ctx: &mut Ctx, t: &Tile) {
         }
     }
 }
-
 fn text_w(s: &str, size: u8) -> i32 {
     (s.chars().count() as i32) * ((size as i32) * 3 / 5)
+}
+
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+    use crate::domain::Catalog;
+
+    /// Дерево: порядок по именам (каталог → файлы → дети), глубины.
+    #[test]
+    fn tree_items_orders_by_name_and_depth() {
+        let mut c = Catalog::new();
+        let root = c.add_dir("Z:\\base", ROOT_SENTINEL).unwrap();
+        let b = c.add_dir("Z:\\base\\b", root).unwrap();
+        let a = c.add_dir("Z:\\base\\a", root).unwrap();
+        c.add_entry("z.pdf", "Z:\\base\\b\\z.pdf", 1, 1, b).unwrap();
+        c.add_entry("y.pdf", "Z:\\base\\a\\y.pdf", 1, 1, a).unwrap();
+        c.add_entry("x.pdf", "Z:\\base\\a\\x.pdf", 1, 1, a).unwrap();
+        let items = tree_items(&c);
+        let flat: Vec<String> = items
+            .iter()
+            .map(|it| match it {
+                TreeItem::Dir { name, depth, .. } => format!("D({depth}){name}"),
+                TreeItem::File { name, depth, .. } => format!("F({depth}){name}"),
+            })
+            .collect();
+        assert_eq!(
+            flat,
+            vec![
+                "D(0)Z:\\base",
+                "D(1)a", "F(2)x.pdf", "F(2)y.pdf",
+                "D(1)b", "F(2)z.pdf"
+            ]
+        );
+    }
+
+    /// Большой каталог: 20k каталогов + 60k файлов — линейно-логарифмическое время.
+    #[test]
+    fn tree_items_20k_dirs_is_fast() {
+        let mut c = Catalog::new();
+        let root = c.add_dir("Z:\\big", ROOT_SENTINEL).unwrap();
+        let mut dirs = vec![root];
+        for i in 1..20000u32 {
+            let p = dirs[(i as usize * 7) % dirs.len()]; // псевдо-случайное дерево
+            let d = c.add_dir(&format!("Z:\\big\\d{i}"), p).unwrap();
+            dirs.push(d);
+        }
+        for i in 0..60000u32 {
+            let p = dirs[(i as usize * 13) % dirs.len()];
+            let _ = c.add_entry(&format!("f{i}.pdf"), &format!("Z:\\big\\f{i}.pdf"), 10, 1, p);
+        }
+        let t0 = std::time::Instant::now();
+        let items = tree_items(&c);
+        let ms = t0.elapsed().as_millis();
+        assert_eq!(items.len(), 20000 + 60000);
+        assert!(ms < 1500, "tree_items 20k+60k занял {ms} мс — O(N²) вернулся?");
+    }
 }
