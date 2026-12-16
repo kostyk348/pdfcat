@@ -1,3 +1,17 @@
+## v0.7.0 — парсер /Differences + LZW + RunLength, интерфейс, ещё скорость
+
+- **`/Differences`**: `FontMap.diff` (код → символ), парсинг `/Encoding` (dict или ссылка) →
+  `/Differences`; глифовые имена Latin-1 + `uniXXXX`/`uXXXX` + лигатуры (`glyph_char`); приоритет:
+  diff → ToUnicode cmap → WinAnsi.
+- **Фильтры**: `lzw_decode` (9–12 бит MSB-first, Clear/EOD, EarlyChange 0/1, толерантный обрыв) и
+  `rle_decode` — в потоках страниц (`stream_of`), в xref/object streams (`raw_stream`) и в цепочках.
+- **UI**: клик по узлу графа → файлы узла в «Результатах» (`graph_nodes`, заполняются в draw_graph);
+  тонкие скроллбары у дерева/результатов; Ctrl+колесо над превью — масштаб (×1.15, 25–800%, % в
+  заголовке), двойной клик — сброс к «по ширине»; `SetProcessDPIAware` (Win7+).
+- **Скорость**: `Catalog::load` читает арену прямо в свой Vec (без второй копии 6.6 МБ файла).
+- 32 теста (+5: LZW вектор и roundtrip, RLE, глифовые имена, /Differences).
+- README: «Честные ограничения» ещё раз актуализированы; таблица паритета — `docs/parity-v0.7.0.md`.
+
 ## v0.6.0 — скорость загрузки, интерфейс, Win7
 
 - **Дерево O(N²)→O(N log N)**: `rebuild_tree` фильтровал все каталоги на каждый узел; теперь

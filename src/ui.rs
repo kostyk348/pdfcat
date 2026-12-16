@@ -86,6 +86,8 @@ pub struct UiState {
     /// Кэш структуры графа (v0.6): parent → дети-каталоги (по имени), parent → первые файлы.
     pub graph_dirs: Option<std::collections::HashMap<u32, Vec<u32>>>,
     pub graph_files: Option<std::collections::HashMap<u32, Vec<u32>>>,
+    /// Прямоугольники узлов графа (dir, x, y, w, h) — заполняются в draw_graph (v0.7).
+    pub graph_nodes: Vec<(u32, i32, i32, i32, i32)>,
     pub stats: Stats,
     pub tree: Vec<TreeItem>,
     pub w: i32,
@@ -139,6 +141,7 @@ impl UiState {
             reload_requested: false,
             graph_dirs: None,
             graph_files: None,
+            graph_nodes: Vec::new(),
             stats: Stats::default(),
             tree: Vec::new(),
             w: 1440,
@@ -270,6 +273,18 @@ pub fn on_click(c: &mut Ctx, x: i32, y: i32) {
     let (tx, ty, tw, th) = ui.r_tree;
     if x >= tx && x < tx + tw && y >= ty && y < ty + th {
         ui.focus = Focus::None;
+        if ui.mode == Mode::Graph {
+            // v0.7: клик по узлу графа показывает его файлы в «Результатах».
+            let hit = ui
+                .graph_nodes
+                .iter()
+                .find(|&&(_, nx, ny, nw, nh)| x >= nx && x < nx + nw && y >= ny && y < ny + nh)
+                .map(|t| t.0);
+            if let Some(d) = hit {
+                show_dir_files(ui, d);
+            }
+            return;
+        }
         let row_h = 22;
         let idx = ((y - ty - 34 + ui.scroll_tree) / row_h) as isize;
         if idx >= 0 {
@@ -320,6 +335,15 @@ pub fn on_click(c: &mut Ctx, x: i32, y: i32) {
 pub fn on_dbl_click(c: &mut Ctx, x: i32, y: i32) {
     // Двойной клик по файлу в дереве или в результатах — открыть PDF (только чтение)
     let ui = &mut c.ui;
+    // v0.7: двойной клик по странице в превью — сброс зума к «по ширине».
+    {
+        let (px, py, pw, ph) = ui.r_preview;
+        if x >= px && x < px + pw && y >= py && y < py + ph && ui.pv.is_some() {
+            ui.pv_zoom = 0.0;
+            ui.pv_offy = 0.0;
+            return;
+        }
+    }
     let (tx, ty, tw, th) = ui.r_tree;
     let row_h = 22;
     if x >= tx && x < tx + tw && y >= ty && y < ty + th {
@@ -347,6 +371,16 @@ pub fn on_wheel(c: &mut Ctx, x: i32, y: i32, delta: i32) {
     let ui = &mut c.ui;
     let inside = |r: (i32, i32, i32, i32)| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3;
     if inside(ui.r_preview) {
+        // v0.7: Ctrl+колесо — масштаб (зум), просто колесо — прокрутка.
+        if crate::win::ctrl_down() && ui.pv.is_some() {
+            let page = ui.pv_page;
+            let (ptw, _) = ui.pv.as_ref().unwrap().media_pt(page);
+            let fit = ((ui.r_preview.2 - 16) as f64 / ptw).max(0.1);
+            let cur = if ui.pv_zoom > 0.0 { ui.pv_zoom } else { fit };
+            let next = (cur * if delta > 0 { 1.15 } else { 1.0 / 1.15 }).clamp(0.25, 8.0);
+            ui.pv_zoom = next;
+            return;
+        }
         if let Some(pv) = ui.pv.as_mut() {
             pv.scroll(delta as f64 * 80.0);
         }
@@ -373,6 +407,9 @@ pub fn hit_clickable(ui: &UiState, x: i32, y: i32) -> bool {
         }
     }
     if inside(ui.r_tree) {
+        if ui.mode == Mode::Graph {
+            return ui.graph_nodes.iter().any(|&(_, nx, ny, nw, nh)| x >= nx && x < nx + nw && y >= ny && y < ny + nh);
+        }
         let idx = ((y - ui.r_tree.1 - 34 + ui.scroll_tree) / 22) as isize;
         if idx >= 0 && (idx as usize) < ui.tree.len() {
             return true;
@@ -692,6 +729,25 @@ fn button(ctx: &Ctx, r: (i32, i32, i32, i32), label: &str, active: bool, text_he
     text(ctx, x + 10, y + 7, label, 15, FW_SEMIBOLD, text_hex);
 }
 
+/// Тонкий индикатор прокрутки у правого края плитки (v0.7).
+/// `top_off` — высота заголовка, `content_h` — полная высота контента, `view_h` — видимая.
+fn scrollbar(ctx: &Ctx, r: (i32, i32, i32, i32), top_off: i32, content_h: i32, view_h: i32, scroll: i32) {
+    if content_h <= view_h || view_h <= 0 {
+        return;
+    }
+    let (x, y, w, h) = r;
+    let track_y = y + top_off;
+    let track_h = h - top_off - 8;
+    if track_h <= 8 {
+        return;
+    }
+    let bar_h = ((track_h as f64) * (view_h as f64 / content_h as f64)).max(16.0) as i32;
+    let max_scroll = (content_h - view_h).max(1);
+    let pos = ((scroll.clamp(0, max_scroll) as f64 / max_scroll as f64) * (track_h - bar_h).max(0) as f64) as i32;
+    fill(ctx, x + w - 8, track_y, 2, track_h, TILE);
+    fill(ctx, x + w - 9, track_y + pos, 4, bar_h.min(track_h), 0x3A4356);
+}
+
 pub fn draw_frame(ctx: &mut Ctx) {
     // Фоновый воркер закончил — перезагрузить каталог и индекс из БД
     if ctx.ui.reload_requested {
@@ -770,7 +826,16 @@ pub fn draw_frame(ctx: &mut Ctx) {
         fill(ctx, b_next.0, b_next.1, b_next.2, b_next.3, TILE);
         text(ctx, b_prev.0 + 11, b_prev.1 + 4, "◀", 15, FW_SEMIBOLD, TEXT);
         text(ctx, b_next.0 + 11, b_next.1 + 4, "▶", 15, FW_SEMIBOLD, TEXT);
-        let page_lbl = format!("{}/{}", ctx.ui.pv_page + 1, ctx.ui.pv.as_ref().map(|p| p.pages()).unwrap_or(0));
+        let page_lbl = if ctx.ui.pv_zoom > 0.0 {
+            format!(
+                "{}/{} · {:.0}%",
+                ctx.ui.pv_page + 1,
+                ctx.ui.pv.as_ref().map(|p| p.pages()).unwrap_or(0),
+                ctx.ui.pv_zoom * 100.0
+            )
+        } else {
+            format!("{}/{}", ctx.ui.pv_page + 1, ctx.ui.pv.as_ref().map(|p| p.pages()).unwrap_or(0))
+        };
         text(ctx, x + wid - 96, by + 5, &page_lbl, 15, FW_SEMIBOLD, MUTED);
         let pv_offx = ctx.ui.pv_offx;
         let mut pv_offy = ctx.ui.pv_offy;
@@ -879,6 +944,14 @@ pub fn draw_frame(ctx: &mut Ctx) {
         if count == 0 {
             text(ctx, x + 14, list_top + 6, "пусто", 13, FW_NORMAL, MUTED);
         }
+        scrollbar(
+            ctx,
+            (x, y, wid, hei),
+            30,
+            ctx.ui.results.len() as i32 * 24,
+            (max_rows - 1).max(1) * 24,
+            ctx.ui.scroll_results,
+        );
     }
 
     // ---- Сайдбар: каталог
@@ -887,6 +960,16 @@ pub fn draw_frame(ctx: &mut Ctx) {
     match ctx.ui.mode {
         Mode::Tree => draw_tree(ctx, &r_tree),
         Mode::Graph => draw_graph(ctx, &r_tree),
+    }
+    {
+        let (tx2, ty2, tw2, th2) = r_tree.xywh();
+        let content_h = if ctx.ui.mode == Mode::Tree {
+            34 + ctx.ui.tree.len() as i32 * 22
+        } else {
+            50 + 25 * 62
+        };
+        let _ = ty2;
+        scrollbar(ctx, (tx2, ty2, tw2, th2), 34, content_h, th2 - 40, ctx.ui.scroll_tree);
     }
 
     // ---- Сайдбар: статистика
@@ -1032,6 +1115,7 @@ fn draw_graph(ctx: &mut Ctx, t: &Tile) {
         ctx.ui.graph_dirs = Some(by_parent);
         ctx.ui.graph_files = Some(files);
     }
+    ctx.ui.graph_nodes.clear();
     let mut cy = t.y + 50 - ctx.ui.scroll_tree;
     let mut frontier: Vec<(u32, i32)> = vec![(root, t.x + t.w / 2)];
     let mut depth = 0u32;
@@ -1087,6 +1171,7 @@ fn draw_graph(ctx: &mut Ctx, t: &Tile) {
             fill(ctx, px - w_name / 2, cy, w_name, 1, BORDER);
             fill(ctx, px - w_name / 2, cy + 25, w_name, 1, BORDER);
             text(ctx, px - w_name / 2 + 8, cy + 5, &label, 13, FW_SEMIBOLD, if is_root { ACCENT } else { TEXT });
+            ctx.ui.graph_nodes.push((d, px - w_name / 2, cy, w_name, 26));
         }
         frontier = next;
         cy += 62;

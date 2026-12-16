@@ -315,6 +315,101 @@ const WINANSI: [u16; 128] = [
     0x00F0, 0x00F1, 0x00F2, 0x00F3, 0x00F4, 0x00F5, 0x00F6, 0x00F7, 0x00F8, 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0x00FD, 0x00FE, 0x00FF,
 ];
 
+/// RunLengthDecode (PDF 7.4.5): 0..=127 — копия n+1 байт; 129..=255 — повтор 257-n раз; 128 — EOD.
+pub(crate) fn rle_decode(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len() * 2);
+    let mut i = 0;
+    while i < src.len() {
+        let n = src[i];
+        i += 1;
+        match n {
+            0..=127 => {
+                let cnt = (n as usize) + 1;
+                let end = (i + cnt).min(src.len());
+                out.extend_from_slice(&src[i..end]);
+                i = end;
+            }
+            128 => break,
+            _ => {
+                let cnt = 257 - (n as usize);
+                if i >= src.len() {
+                    break;
+                }
+                let b = src[i];
+                i += 1;
+                out.extend(std::iter::repeat(b).take(cnt));
+            }
+        }
+    }
+    out
+}
+
+/// LZWDecode (PDF 7.4.4): коды 9..12 бит MSB-first, Clear=256, EOD=257.
+/// `early_change` — /DecodeParms /EarlyChange (по умолчанию 1 в PDF).
+pub(crate) fn lzw_decode(src: &[u8], early_change: bool) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(src.len() * 3);
+    let mut table: Vec<Vec<u8>> = Vec::with_capacity(4096);
+    let reset = |t: &mut Vec<Vec<u8>>| {
+        t.clear();
+        for i in 0..256u16 {
+            t.push(vec![i as u8]);
+        }
+        t.push(Vec::new()); // 256 Clear
+        t.push(Vec::new()); // 257 EOD
+    };
+    reset(&mut table);
+    let mut bits: u32 = 0;
+    let mut nbits: u32 = 0;
+    let mut code_len: u32 = 9;
+    let early = early_change as usize;
+    let mut prev: Option<Vec<u8>> = None;
+    let mut pos = 0usize;
+    loop {
+        while nbits < code_len {
+            if pos >= src.len() {
+                return Some(out); // обрыв без EOD — толерантно, как у остальных парсеров
+            }
+            bits = (bits << 8) | src[pos] as u32;
+            pos += 1;
+            nbits += 8;
+        }
+        let code = ((bits >> (nbits - code_len)) & ((1u32 << code_len) - 1)) as usize;
+        nbits -= code_len;
+        if code == 257 {
+            break;
+        }
+        if code == 256 {
+            reset(&mut table);
+            code_len = 9;
+            prev = None;
+            continue;
+        }
+        let entry: Vec<u8> = if code < table.len() {
+            table[code].clone()
+        } else if code == table.len() {
+            let p = prev.as_ref()?;
+            let mut e = p.clone();
+            e.push(p[0]);
+            e
+        } else {
+            return None;
+        };
+        out.extend_from_slice(&entry);
+        if let Some(p) = prev {
+            if table.len() < 4096 {
+                let mut nv = p;
+                nv.push(entry[0]);
+                table.push(nv);
+                if code_len < 12 && table.len() + early == (1usize << code_len) {
+                    code_len += 1;
+                }
+            }
+        }
+        prev = Some(entry);
+    }
+    Some(out)
+}
+
 fn byte_to_unicode(b: u8) -> Option<char> {
     match b {
         0x00..=0x7F => char::from_u32(u32::from(b)),
@@ -462,6 +557,8 @@ impl PdfDoc {
             span[ds..ds + e].to_vec()
         };
         let out = match dict.remove(&b"Filter".to_vec()) {
+            Some(Value::Name(n)) if n == b"LZWDecode" => lzw_decode(&raw, true)?,
+            Some(Value::Name(n)) if n == b"RunLengthDecode" => rle_decode(&raw),
             Some(Value::Name(n)) if n == b"FlateDecode" => {
                 match crate::inflate::zlib_decompress_tolerant(&raw) {
                     Ok(v) => v,
@@ -480,6 +577,10 @@ impl PdfDoc {
                     if let Value::Name(n) = it {
                         if n == b"FlateDecode" {
                             acc = crate::inflate::zlib_decompress(&acc).ok()?;
+                        } else if n == b"LZWDecode" {
+                            acc = lzw_decode(&acc, true)?;
+                        } else if n == b"RunLengthDecode" {
+                            acc = rle_decode(&acc);
                         } else {
                             break;
                         }
@@ -893,14 +994,23 @@ impl PdfDoc {
         let filtered = match dict.remove(&b"Filter".to_vec()) {
             Some(Value::Name(n)) if n == b"FlateDecode" => zlib_decompress(raw)
                 .map_err(|_| ExtractError::Unsupported("flate"))?,
+            Some(Value::Name(n)) if n == b"LZWDecode" => lzw_decode(raw, true)
+                .ok_or(ExtractError::Unsupported("lzw"))?,
+            Some(Value::Name(n)) if n == b"RunLengthDecode" => rle_decode(raw),
             Some(Value::Array(items)) => {
-                // Цепочка: FlateDecode может идти до терминального (DCTDecode и др.),
+                // Цепочка: Flate/LZW/RunLength могут идти до терминального (DCTDecode и др.),
                 // терминальный фильтр оставляет данные как есть (их декодирует consumer).
                 let mut out = raw.to_vec();
                 for it in items {
                     match it {
                         Value::Name(n) if n == b"FlateDecode" => {
                             out = zlib_decompress(&out).map_err(|_| ExtractError::Unsupported("flate"))?;
+                        }
+                        Value::Name(n) if n == b"LZWDecode" => {
+                            out = lzw_decode(&out, true).ok_or(ExtractError::Unsupported("lzw"))?;
+                        }
+                        Value::Name(n) if n == b"RunLengthDecode" => {
+                            out = rle_decode(&out);
                         }
                         _ => break,
                     }
@@ -1213,6 +1323,8 @@ fn utf16be_to_string(bytes: &[u8]) -> Option<String> {
 pub(crate) struct FontMap {
     pub two_byte: bool,
     pub cmap: ToUnicode,
+    /// /Differences: код → символ (глифовые имена, v0.7.0).
+    pub diff: HashMap<u16, char>,
     pub bold: bool,
     pub italic: bool,
     pub mono: bool,
@@ -1368,6 +1480,7 @@ pub(crate) fn page_fonts(doc: &PdfDoc, page_obj: u32) -> HashMap<Vec<u8>, FontMa
                     let mut fm = FontMap {
                         two_byte: subtype == b"Type0",
                         cmap: ToUnicode::default(),
+                        diff: HashMap::new(),
                         bold: base_s.contains("bold") || base_s.contains("black") || base_s.contains("semibold"),
                         italic: base_s.contains("italic") || base_s.contains("oblique"),
                         mono: base_s.contains("courier")
@@ -1378,6 +1491,30 @@ pub(crate) fn page_fonts(doc: &PdfDoc, page_obj: u32) -> HashMap<Vec<u8>, FontMa
                         if let Ok(Some(cmap_src)) = doc.stream_of(tu) {
                             if cmap_src.len() <= 16 * 1024 * 1024 {
                                 fm.cmap = parse_cmap(&cmap_src);
+                            }
+                        }
+                    }
+                    // /Encoding /Differences: [code /name /name …] — кодировка глифов
+                    // простых шрифтов (v0.7.0). Работает и когда /Encoding — ссылка.
+                    let enc_dict = match fdict.get(&b"Encoding".to_vec()) {
+                        Some(Value::Dict(d)) => Some(d.clone()),
+                        Some(Value::Ref(n, _)) => doc.obj_dict(*n),
+                        _ => None,
+                    };
+                    if let Some(ed) = enc_dict {
+                        if let Some(Value::Array(items)) = ed.get(&b"Differences".to_vec()) {
+                            let mut code: u32 = 0;
+                            for it in items {
+                                match it {
+                                    Value::Num(n) => code = *n as u32,
+                                    Value::Name(nm) => {
+                                        if let Some(ch) = glyph_char(&String::from_utf8_lossy(nm)) {
+                                            fm.diff.insert(code as u16, ch);
+                                        }
+                                        code = code.wrapping_add(1);
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                     }
@@ -1682,6 +1819,104 @@ fn read_tj_array(data: &[u8], mut i: usize) -> (Vec<(Option<Vec<u8>>, Option<i32
     (out, i)
 }
 
+/// Глифовое имя → символ: одиночный символ, uniXXXX/uXXXX, стандартные имена Adobe Latin-1.
+pub(crate) fn glyph_char(name: &str) -> Option<char> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut chars = name.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        return Some(c);
+    }
+    if let Some(hex) = name.strip_prefix("uni") {
+        if hex.len() >= 4 {
+            if let Ok(v) = u32::from_str_radix(&hex[..4], 16) {
+                return char::from_u32(v);
+            }
+        }
+    }
+    if let Some(hex) = name.strip_prefix('u') {
+        if (4..=6).contains(&hex.len()) {
+            if let Ok(v) = u32::from_str_radix(hex, 16) {
+                return char::from_u32(v);
+            }
+        }
+    }
+    let c = match name {
+        "space" => ' ',
+        "exclam" => '!',
+        "quotedbl" => '"',
+        "numbersign" => '#',
+        "dollar" => '$',
+        "percent" => '%',
+        "ampersand" => '&',
+        "quotesingle" => '\'',
+        "parenleft" => '(',
+        "parenright" => ')',
+        "asterisk" => '*',
+        "plus" => '+',
+        "comma" => ',',
+        "hyphen" | "sfthyphen" => '-',
+        "period" => '.',
+        "slash" => '/',
+        "zero" => '0',
+        "one" => '1',
+        "two" => '2',
+        "three" => '3',
+        "four" => '4',
+        "five" => '5',
+        "six" => '6',
+        "seven" => '7',
+        "eight" => '8',
+        "nine" => '9',
+        "colon" => ':',
+        "semicolon" => ';',
+        "less" => '<',
+        "equal" => '=',
+        "greater" => '>',
+        "question" => '?',
+        "at" => '@',
+        "bracketleft" => '[',
+        "backslash" => '\\',
+        "bracketright" => ']',
+        "asciicircum" => '^',
+        "underscore" => '_',
+        "grave" => '`',
+        "braceleft" => '{',
+        "bar" => '|',
+        "braceright" => '}',
+        "asciitilde" => '~',
+        "quoteleft" => '\u{2018}',
+        "quoteright" => '\u{2019}',
+        "quotedblleft" => '\u{201C}',
+        "quotedblright" => '\u{201D}',
+        "endash" => '\u{2013}',
+        "emdash" => '\u{2014}',
+        "bullet" => '\u{2022}',
+        "periodcentered" => '\u{00B7}',
+        "ellipsis" => '\u{2026}',
+        "minus" => '\u{2212}',
+        "nbspace" | "nonbreakingspace" => '\u{00A0}',
+        "degree" => '\u{00B0}',
+        "fi" => '\u{FB01}',
+        "fl" => '\u{FB02}',
+        "germandbls" => '\u{00DF}',
+        "section" => '\u{00A7}',
+        "paragraph" => '\u{00B6}',
+        "registered" => '\u{00AE}',
+        "copyright" => '\u{00A9}',
+        "trademark" => '\u{2122}',
+        "Euro" => '\u{20AC}',
+        "sterling" => '\u{00A3}',
+        "yen" => '\u{00A5}',
+        "plusminus" => '\u{00B1}',
+        "multiply" => '\u{00D7}',
+        "divide" => '\u{00F7}',
+        _ => return None,
+    };
+    Some(c)
+}
+
 fn decode_bytes(raw: &[u8], font: Option<&FontMap>) -> String {
     if let Some(f) = font {
         if f.two_byte {
@@ -1699,9 +1934,13 @@ fn decode_bytes(raw: &[u8], font: Option<&FontMap>) -> String {
             }
             return s;
         }
-        if !f.cmap.map.is_empty() {
+        if !f.cmap.map.is_empty() || !f.diff.is_empty() {
             let mut s = String::new();
             for &b in raw {
+                if let Some(&c) = f.diff.get(&u16::from(b)) {
+                    s.push(c);
+                    continue;
+                }
                 match f.cmap.map.get(&u32::from(b)) {
                     Some(t) => s.push_str(t),
                     None => {
@@ -1726,6 +1965,116 @@ fn decode_bytes(raw: &[u8], font: Option<&FontMap>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LZWDecode: ручной вектор Clear, 'A', 'B', EOD (9-битные коды MSB-first).
+    #[test]
+    fn lzw_minimal_literals() {
+        // 256=1_0000_0000, 65=0_0100_0001, 66=0_0100_0010, 257=1_0000_0001
+        // 36 бит → 5 байт (с паддингом нулями): 10000000 00010000 01001000 01010000 00010000
+        let packed = [0b1000_0000u8, 0b0001_0000, 0b0100_1000, 0b0101_0000, 0b0001_0000];
+        assert_eq!(
+            lzw_decode(&packed, true).as_deref(),
+            Some(&b"AB"[..]),
+            "Clear, A, B, EOD"
+        );
+    }
+
+    /// LZWDecode: кодер→декодер на повторяющейся строке (early change = 1).
+    #[test]
+    fn lzw_roundtrip_with_repeats() {
+        fn encode(data: &[u8], early: bool) -> Vec<u8> {
+            let mut dict: std::collections::HashMap<Vec<u8>, u16> = std::collections::HashMap::new();
+            for i in 0..256u16 {
+                dict.insert(vec![i as u8], i);
+            }
+            let mut out: Vec<u8> = Vec::new();
+            let mut bits: u64 = 0;
+            let mut nbits: u32 = 0;
+            let mut code_len: u32 = 9;
+            let mut next_code: u16 = 258;
+            let put = |code: u16, cl: u32, bits: &mut u64, nbits: &mut u32, out: &mut Vec<u8>| {
+                *bits = (*bits << cl) | code as u64;
+                *nbits += cl;
+                while *nbits >= 8 {
+                    out.push((*bits >> (*nbits - 8)) as u8);
+                    *nbits -= 8;
+                }
+            };
+            put(256, code_len, &mut bits, &mut nbits, &mut out); // Clear
+            let mut cur: Vec<u8> = Vec::new();
+            for &b in data {
+                let mut cand = cur.clone();
+                cand.push(b);
+                if dict.contains_key(&cand) {
+                    cur = cand;
+                } else {
+                    if !cur.is_empty() {
+                        put(dict[&cur], code_len, &mut bits, &mut nbits, &mut out);
+                        if next_code < 4096 {
+                            dict.insert(cand, next_code);
+                            next_code += 1;
+                            if code_len < 12 && next_code as usize + early as usize == (1 << code_len) {
+                                code_len += 1;
+                            }
+                        }
+                    }
+                    cur = vec![b];
+                }
+            }
+            if !cur.is_empty() {
+                put(dict[&cur], code_len, &mut bits, &mut nbits, &mut out);
+            }
+            put(257, code_len, &mut bits, &mut nbits, &mut out); // EOD
+            if nbits > 0 {
+                out.push((bits << (8 - nbits)) as u8);
+            }
+            out
+        }
+        let src = b"abracadabra abracadabra abracadabra ----AAAA----ABABABAB the quick brown fox ";
+        for early in [true, false] {
+            let enc = encode(src, early);
+            let dec = lzw_decode(&enc, early).expect("decode");
+            assert_eq!(dec, src, "roundtrip early={early}");
+        }
+    }
+
+    /// RunLengthDecode: литеральный блок + повтор + EOD.
+    #[test]
+    fn rle_basic() {
+        // 2 → 3 литерала "abc"; 254 → 257-254=3 повтора 'x'; 128 → EOD
+        let src = [2u8, b'a', b'b', b'c', 254, b'x', 128];
+        assert_eq!(rle_decode(&src), b"abcxxx".to_vec());
+        // хвост без EOD и обрезанный повтор не паникуют
+        let _ = rle_decode(&[5, 1, 2]);
+        let _ = rle_decode(&[254]);
+    }
+
+    /// Глифовые имена: одиночные, uniXXXX, стандартные имена.
+    #[test]
+    fn glyph_names_map_to_chars() {
+        assert_eq!(glyph_char("A"), Some('A'));
+        assert_eq!(glyph_char("space"), Some(' '));
+        assert_eq!(glyph_char("quoteright"), Some('\u{2019}'));
+        assert_eq!(glyph_char("uni0416"), Some('\u{0416}'));
+        assert_eq!(glyph_char("u00e9"), Some('\u{00e9}'));
+        assert_eq!(glyph_char("unknownGlyphName"), None);
+    }
+
+    /// /Differences: код из массива перекрывает базовую кодировку.
+    #[test]
+    fn differences_override_encoding() {
+        let fm = FontMap {
+            two_byte: false,
+            cmap: ToUnicode::default(),
+            diff: [(0x41u16, 'Ж'), (0x42u16, ' ')].into_iter().collect(),
+            bold: false,
+            italic: false,
+            mono: false,
+        };
+        // 0x41 → 'Ж' (из Differences), 0x43 → 'C' (базовая WinAnsi), 0x42 → пробел
+        let s = decode_bytes(&[0x41, 0x42, 0x43], Some(&fm));
+        assert_eq!(s, "Ж C");
+    }
 
     const FX: &str = "tests/fixtures/";
 

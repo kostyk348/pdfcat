@@ -704,6 +704,9 @@ pub fn render_to_bmp(w: i32, h: i32, ui: UiState, path: &str) -> bool {
 pub fn run_gui() -> i32 {
     unsafe {
         let _ = FreeConsole();
+        // v0.7: DPI-awareness (Vista+): без неё на масштабированных дисплеях
+        // Windows растягивает растровый кадр и всё мылится.
+        let _ = SetProcessDPIAware();
         let (mut win_w, mut win_h) = (1440i32, 900i32);
         {
             #[repr(C)]
@@ -798,4 +801,5 @@ extern "system" {
     fn system_parameters_info_a(action: u32, param: u32, pv: *mut c_void, init: u32) -> i32;
     fn FreeConsole() -> i32;
     pub fn GetKeyState(vk: i32) -> i16;
+    pub fn SetProcessDPIAware() -> i32;
 }

@@ -47,30 +47,38 @@ impl Catalog {
     }
 
     pub fn load(path: &str) -> io::Result<Catalog> {
-        let mut buf = Vec::new();
-        std::fs::File::open(path)?.read_to_end(&mut buf)?;
-        if buf.len() < 24 || &buf[..7] != MAGIC {
+        // v0.7: арена читается прямо в свой Vec — без копии из общего буфера
+        // (раньше: read_to_end всего файла + to_vec арены — лишний memcpy на старте).
+        let mut f = std::fs::File::open(path)?;
+        let mut head = [0u8; 23];
+        f.read_exact(&mut head)?;
+        if &head[..7] != MAGIC {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "не PDFCAT1"));
         }
         let rd_u32 = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
         let rd_u64 = |b: &[u8], o: usize| {
             u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]])
         };
-        let n_dirs = rd_u32(&buf, 7) as usize;
-        let n_entries = rd_u32(&buf, 11) as usize;
-        let arena_len = rd_u32(&buf, 15) as usize;
-        let root = rd_u32(&buf, 19);
-        let mut o = 23;
-        if buf.len() < o + arena_len {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "обрезанный файл"));
-        }
+        let n_dirs = rd_u32(&head, 7) as usize;
+        let n_entries = rd_u32(&head, 11) as usize;
+        let arena_len = rd_u32(&head, 15) as usize;
+        let root = rd_u32(&head, 19);
+        let mut arena_buf = vec![0u8; arena_len];
+        f.read_exact(&mut arena_buf)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "обрезанный файл"))?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)?;
         let mut cat = Catalog {
-            arena: StringArena::from_bytes(buf[o..o + arena_len].to_vec()),
+            arena: StringArena::from_bytes(arena_buf),
             dirs: DirPool::new(),
             entries: EntryPool::new(),
             root,
         };
-        o += arena_len;
+        let mut o = 0usize;
+        let need = n_dirs * 12 + n_entries * 37;
+        if buf.len() < need {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "обрезанный файл"));
+        }
         cat.dirs.path.reserve(n_dirs);
         for _ in 0..n_dirs {
             let (po, pl) = (rd_u32(&buf, o), rd_u32(&buf, o + 4));
